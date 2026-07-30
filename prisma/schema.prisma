@@ -1,0 +1,462 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  MANAGER
+  TEAM_LEADER
+  VIEWER
+}
+
+enum TrackingType {
+  SERIAL
+  QUANTITY
+}
+
+enum SerialStatus {
+  IN_STOCK // held at Company, not yet issued to a team
+  WITH_TEAM
+  INSTALLED
+  RETURNED
+  DAMAGED
+  LOST
+}
+
+enum TransactionType {
+  RECEIVE // ISP delivers stock to the contractor (Company)
+  TRANSFER // Company -> Team, or Team -> Team
+  INSTALL // Team -> Job (consumed on a completed installation)
+  COMPLAINT_USE // Team -> Complaint (consumed on a repair visit)
+  RETURN // Team -> Company
+  ADJUSTMENT // manual correction, requires a note
+  LOST
+  DAMAGED
+  FOUND
+}
+
+enum LocationType {
+  COMPANY
+  TEAM
+  JOB
+  COMPLAINT
+  WRITEOFF // sink for LOST/DAMAGED, source for FOUND
+}
+
+enum JobStatus {
+  PENDING
+  ASSIGNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum ComplaintStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum SourceDocumentStatus {
+  UPLOADED
+  EXTRACTED
+  CONFIRMED
+  FAILED
+}
+
+// Why the customer needed an installer on-site — not a workflow status
+// (that's JobStatus). Mirrors the "Stats" column in the real Excel Finish
+// sheet, where NEW is by far the most common case.
+enum InstallationType {
+  NEW
+  RELOCATION_LV2
+  RENEW
+}
+
+// ---------------------------------------------------------------------------
+// Users & Teams
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String    @id @default(uuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         Role
+  teamId       String? // scopes TEAM_LEADER / installer users to one team
+  isActive     Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  team                 Team?             @relation(fields: [teamId], references: [id])
+  performedTransactions StockTransaction[] @relation("TransactionPerformedBy")
+  assignedJobs         Job[]             @relation("JobAssignedInstaller")
+  uploadedPhotos       JobPhoto[]
+  uploadedDocuments    SourceDocument[]
+  generatedBillingBatches BillingBatch[]
+  auditLogs            AuditLog[]
+
+  @@map("users")
+}
+
+model Team {
+  id       String  @id @default(uuid())
+  code     String  @unique // OA1, OA2, ...
+  name     String
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users               User[]
+  serials             MaterialSerial[]
+  jobs                Job[]
+  stockBalances       StockBalance[]
+  transactionsFrom    StockTransaction[] @relation("TransactionFromTeam")
+  transactionsTo      StockTransaction[] @relation("TransactionToTeam")
+
+  @@map("teams")
+}
+
+// ---------------------------------------------------------------------------
+// Materials & Serials
+// ---------------------------------------------------------------------------
+
+model Material {
+  id           String       @id @default(uuid())
+  code         String       @unique // A1..A9, matches the source Excel codes
+  name         String
+  trackingType TrackingType
+  unit         String       @default("pcs")
+  isActive     Boolean      @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  serials           MaterialSerial[]
+  stockTransactions StockTransaction[]
+  stockBalances     StockBalance[]
+  jobMaterials      JobMaterial[]
+  complaintMaterials ComplaintMaterial[]
+
+  @@map("materials")
+}
+
+model MaterialSerial {
+  id           String       @id @default(uuid())
+  materialId   String
+  serialNumber String       @unique
+  brand        String? // e.g. Huawei, Nokia (only meaningful for ONU-type materials)
+  status       SerialStatus @default(IN_STOCK)
+  currentTeamId String?
+  currentJobId  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  material          Material           @relation(fields: [materialId], references: [id])
+  currentTeam       Team?              @relation(fields: [currentTeamId], references: [id])
+  currentJob        Job?               @relation(fields: [currentJobId], references: [id])
+  stockTransactions StockTransaction[]
+  jobMaterials      JobMaterial[]
+  complaintMaterials ComplaintMaterial[]
+
+  @@index([materialId])
+  @@index([currentTeamId])
+  @@map("material_serials")
+}
+
+// ---------------------------------------------------------------------------
+// Stock Ledger
+// ---------------------------------------------------------------------------
+
+model StockTransaction {
+  id         String          @id @default(uuid())
+  type       TransactionType
+  materialId String
+  serialId   String?
+  quantity   Int
+
+  fromLocationType LocationType
+  fromTeamId       String?
+  toLocationType   LocationType
+  toTeamId         String?
+
+  jobId       String?
+  complaintId String?
+
+  performedByUserId String
+  occurredAt        DateTime @default(now())
+  note              String?
+  createdAt         DateTime @default(now())
+
+  material    Material        @relation(fields: [materialId], references: [id])
+  serial      MaterialSerial? @relation(fields: [serialId], references: [id])
+  fromTeam    Team?           @relation("TransactionFromTeam", fields: [fromTeamId], references: [id])
+  toTeam      Team?           @relation("TransactionToTeam", fields: [toTeamId], references: [id])
+  job         Job?            @relation(fields: [jobId], references: [id])
+  complaint   Complaint?      @relation(fields: [complaintId], references: [id])
+  performedBy User            @relation("TransactionPerformedBy", fields: [performedByUserId], references: [id])
+
+  @@index([materialId])
+  @@index([serialId])
+  @@index([jobId])
+  @@index([complaintId])
+  @@index([occurredAt])
+  @@map("stock_transactions")
+}
+
+// Materialized running balance, kept in sync with StockTransaction inserts
+// inside the same DB transaction. Source of truth remains StockTransaction;
+// this table exists purely to make Current Stock / dashboard reads fast.
+model StockBalance {
+  id           String       @id @default(uuid())
+  materialId   String
+  locationType LocationType // COMPANY or TEAM only
+  teamId       String? // null when locationType = COMPANY
+  // teamId ?? 'COMPANY' - Postgres unique indexes treat NULL as distinct,
+  // so uniqueness can't be enforced directly on a nullable teamId column;
+  // this materialized key gives every (material, location) pair one row.
+  locationKey  String
+  quantity     Int          @default(0)
+  updatedAt    DateTime     @updatedAt
+
+  material Material @relation(fields: [materialId], references: [id])
+  team     Team?    @relation(fields: [teamId], references: [id])
+
+  @@unique([materialId, locationKey])
+  @@map("stock_balances")
+}
+
+// ---------------------------------------------------------------------------
+// Work Orders / Jobs / Installation
+// ---------------------------------------------------------------------------
+
+// A named plan (e.g. "25 Mbps") and its price. Priced-at-install amount is
+// still stored denormalized on Job (package/amount) so a later price change
+// never rewrites historical billing — this table is the picker/lookup, not
+// the source of truth for what a past job was actually billed.
+model ServicePlan {
+  id       String  @id @default(uuid())
+  label    String  @unique // e.g. "25 Mbps"
+  mbps     Int
+  amount   Int // MMK
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  jobs Job[]
+
+  @@map("service_plans")
+}
+
+model Job {
+  id               String    @id @default(uuid())
+  workOrderNumber  String    @unique
+  customerName     String
+  phone            String?
+  address          String?
+  township         String?
+  package          String? // Mbps plan label, copied from ServicePlan at install time
+  appointmentDate  DateTime?
+  notes            String?
+  status           JobStatus @default(PENDING)
+  installationType InstallationType?
+
+  assignedTeamId       String?
+  assignedInstallerId  String?
+  sourceDocumentId     String? @unique
+  servicePlanId        String?
+
+  activationDate DateTime? // set on completion, drives billing period selection
+  amount         Int? // billed amount for this job, copied from ServicePlan at install time
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  assignedTeam      Team?              @relation(fields: [assignedTeamId], references: [id])
+  assignedInstaller User?              @relation("JobAssignedInstaller", fields: [assignedInstallerId], references: [id])
+  sourceDocument    SourceDocument?    @relation(fields: [sourceDocumentId], references: [id])
+  servicePlan       ServicePlan?       @relation(fields: [servicePlanId], references: [id])
+  serials           MaterialSerial[]
+  jobMaterials      JobMaterial[]
+  photos            JobPhoto[]
+  complaints        Complaint[]
+  stockTransactions StockTransaction[]
+  billingBatchJobs  BillingBatchJob[]
+
+  @@index([assignedTeamId])
+  @@index([status])
+  @@map("jobs")
+}
+
+model JobMaterial {
+  id           String  @id @default(uuid())
+  jobId        String
+  materialId   String
+  serialId     String?
+  quantity     Int
+  cableLength  Int? // meters, relevant for Drop Cable
+
+  // Drop Cable only: the drum's running meter counter before/after this
+  // job (counts down as cable is used off the drum) and which physical
+  // drum it came from — e.g. "CD-10", "D-273". cableLength is normally
+  // cableDrumMeterBefore - cableDrumMeterAfter, but kept independently
+  // editable since that's the value written directly on the paper form.
+  cableDrumNo          String?
+  cableDrumMeterBefore Int?
+  cableDrumMeterAfter  Int?
+
+  job      Job             @relation(fields: [jobId], references: [id])
+  material Material        @relation(fields: [materialId], references: [id])
+  serial   MaterialSerial? @relation(fields: [serialId], references: [id])
+
+  @@index([jobId])
+  @@map("job_materials")
+}
+
+model JobPhoto {
+  id             String   @id @default(uuid())
+  jobId          String
+  fileUrl        String
+  uploadedByUserId String
+  uploadedAt     DateTime @default(now())
+
+  job          Job  @relation(fields: [jobId], references: [id])
+  uploadedBy   User @relation(fields: [uploadedByUserId], references: [id])
+
+  @@index([jobId])
+  @@map("job_photos")
+}
+
+// ---------------------------------------------------------------------------
+// Complaints
+// ---------------------------------------------------------------------------
+
+model Complaint {
+  id               String          @id @default(uuid())
+  jobId            String
+  reportedDate     DateTime        @default(now())
+  description      String
+  resolvedDate     DateTime?
+  status           ComplaintStatus @default(OPEN)
+  sourceDocumentId String?         @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  job               Job                 @relation(fields: [jobId], references: [id])
+  sourceDocument    SourceDocument?     @relation(fields: [sourceDocumentId], references: [id])
+  complaintMaterials ComplaintMaterial[]
+  stockTransactions StockTransaction[]
+
+  @@index([jobId])
+  @@map("complaints")
+}
+
+model ComplaintMaterial {
+  id          String  @id @default(uuid())
+  complaintId String
+  materialId  String
+  serialId    String?
+  quantity    Int
+
+  complaint Complaint       @relation(fields: [complaintId], references: [id])
+  material  Material        @relation(fields: [materialId], references: [id])
+  serial    MaterialSerial? @relation(fields: [serialId], references: [id])
+
+  @@index([complaintId])
+  @@map("complaint_materials")
+}
+
+// ---------------------------------------------------------------------------
+// Billing
+// ---------------------------------------------------------------------------
+
+model BillingBatch {
+  id                String   @id @default(uuid())
+  periodStart       DateTime
+  periodEnd         DateTime
+  generatedByUserId String
+  generatedAt       DateTime @default(now())
+  exportFileUrl     String?
+
+  generatedBy User              @relation(fields: [generatedByUserId], references: [id])
+  jobs        BillingBatchJob[]
+
+  @@map("billing_batches")
+}
+
+model BillingBatchJob {
+  id                 String    @id @default(uuid())
+  billingBatchId     String
+  jobId              String
+  amount             Int
+  paymentReceivedDate DateTime?
+
+  billingBatch BillingBatch @relation(fields: [billingBatchId], references: [id])
+  job          Job          @relation(fields: [jobId], references: [id])
+
+  @@unique([billingBatchId, jobId])
+  @@map("billing_batch_jobs")
+}
+
+// ---------------------------------------------------------------------------
+// Work Order Import (OCR -> LLM -> Review -> Confirm)
+// ---------------------------------------------------------------------------
+
+model SourceDocument {
+  id               String               @id @default(uuid())
+  fileUrl          String
+  ocrText          String?
+  llmExtractedJson String?
+  status           SourceDocumentStatus @default(UPLOADED)
+  uploadedByUserId String
+  uploadedAt       DateTime             @default(now())
+
+  uploadedBy User       @relation(fields: [uploadedByUserId], references: [id])
+  job        Job?
+  complaint  Complaint?
+
+  @@map("source_documents")
+}
+
+// ---------------------------------------------------------------------------
+// Audit Log & Settings
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  before     String?
+  after      String?
+  occurredAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([occurredAt])
+  @@map("audit_logs")
+}
+
+model Setting {
+  id    String @id @default(uuid())
+  key   String @unique
+  value String
+
+  @@map("settings")
+}
